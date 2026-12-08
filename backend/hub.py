@@ -46,6 +46,7 @@ import os
 import secrets
 import threading
 import time
+from collections import Counter
 from datetime import datetime
 from typing import Literal, Optional
 
@@ -58,6 +59,9 @@ from sqlalchemy.orm import Session
 
 from auth import require_pool_owner
 from database import Base, SessionLocal, User, get_db
+
+import journal  # closed-trade journal: tracks adds / partial closes per open cycle
+import ladder_history  # PRIME-5 ladder entries per account + symbol + side
 
 log = logging.getLogger(__name__)
 
@@ -154,6 +158,9 @@ class HubFeed(Base):
     last_at   = Column(DateTime, nullable=False, default=datetime.utcnow)
     positions = Column(Integer, nullable=False, default=0)
     orders    = Column(Integer, nullable=False, default=0)
+    # Can this feed see entry orders / position TP-SL right now? null = it did not say.
+    entries_readable = Column(Boolean, nullable=True)
+    tpsl_readable    = Column(Boolean, nullable=True)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -361,26 +368,45 @@ def make_client(cred: HubCredential):
 # ═══════════════════════════════════════════════════════════════════════════
 
 def apply_state(db: Session, *, user_id: int, exchange: str, device: str, source: str,
-                credential_id: Optional[int], positions: list[dict], orders: list[dict]) -> None:
+                credential_id: Optional[int], positions: list[dict], orders: list[dict],
+                entries_readable: Optional[bool] = None, tpsl_readable: Optional[bool] = None) -> None:
     """Make the stored rows for (exchange, device, source) match this fresh state."""
     now = datetime.utcnow()
     scope = dict(user_id=user_id, exchange=exchange, device=device, source=source)
+
+    # Orders of the previous reading (replaced below): an entry order that is gone
+    # when the margin steps up tells the real fill price.
+    previous = db.query(HubOrder).filter_by(**scope, kind="entry").all()
 
     seen = set()
     for p in positions:
         seen.add(p["external_id"])
         row = (db.query(HubPosition).filter_by(**scope, external_id=p["external_id"]).first())
+        new_cycle = False
         if row is None:
             row = HubPosition(**scope, external_id=p["external_id"], credential_id=credential_id,
                               symbol=p["symbol"], side=p["side"], qty=p["qty"],
                               opened_at=p.get("opened_at") or now)
             db.add(row)
-        elif row.status == "closed":          # same id came back: reopen
-            row.status, row.closed_at, row.opened_at = "open", None, p.get("opened_at") or now
+            db.flush()                         # id for the journal tracker
+            journal.track_open(db, row, p)
+            new_cycle = True
+        elif row.status == "closed":
+            if journal.is_glitch(db, row, now):   # gone for a moment only: same trade, keep its history
+                journal.track_step(db, row, p)
+                row.status, row.closed_at = "open", None
+            else:                              # same id came back later: a new trade
+                row.status, row.closed_at, row.opened_at = "open", None, p.get("opened_at") or now
+                journal.track_open(db, row, p)
+                new_cycle = True
+        else:
+            journal.track_step(db, row, p)     # before the row takes the new values
         for f in ("symbol", "side", "qty", "avg_entry", "leverage", "margin",
                   "unrealized_pnl", "liq_price", "margin_mode"):
             setattr(row, f, p.get(f))
         row.status, row.last_seen_at = "open", now
+        gone = () if entries_readable is False else _vanished_prices(p, previous, orders)
+        ladder_history.record(db, user_id, device, p, new=new_cycle, vanished=gone)
 
     for row in db.query(HubPosition).filter_by(**scope, status="open").all():
         if row.external_id not in seen:       # gone from the exchange: closed
@@ -398,7 +424,16 @@ def apply_state(db: Session, *, user_id: int, exchange: str, device: str, source
         feed = HubFeed(**scope)
         db.add(feed)
     feed.last_at, feed.positions, feed.orders = now, len(positions), len(orders)
+    feed.entries_readable, feed.tpsl_readable = entries_readable, tpsl_readable
     db.commit()
+
+
+def _vanished_prices(p: dict, previous: list, orders: list[dict]) -> tuple:
+    side = "buy" if p["side"] == "long" else "sell"
+    old = Counter(o.price for o in previous if o.symbol == p["symbol"] and o.side == side and o.price)
+    new = Counter(o.get("price") for o in orders
+                  if o["symbol"] == p["symbol"] and o["side"] == side and o["kind"] == "entry")
+    return tuple((old - new).elements())
 
 
 def sync_credential(db: Session, cred: HubCredential) -> None:
@@ -446,8 +481,16 @@ def start_engine() -> None:
                 sync_all(db)
                 import hub_ladder  # lazy: hub_ladder imports hub
                 hub_ladder.reconcile_all(db)
+                journal.run(db)    # log positions that closed on supervised accounts
             except Exception as exc:
                 log.error("hub poller error: %s", exc)
+                db.rollback()
+            try:
+                import alerts      # lazy: alerts -> mission -> hub
+                alerts.run(db)     # calls / texts when a ladder needs you (ALERTS_ENABLED servers only)
+            except Exception as exc:
+                log.error("alerts pass error: %s", exc)
+                db.rollback()
             finally:
                 db.close()
 
@@ -598,6 +641,8 @@ class KcexSnapshot(BaseModel):
     device: str = Field(min_length=1, max_length=40)
     positions: list[KcexPosition] = []
     orders: list[KcexOrder] = []
+    entries_readable: Optional[bool] = None     # sent by KCEX reader 1.0.4+
+    tpsl_readable: Optional[bool] = None
 
 
 def _ingest_user_id(x_hub_token: Optional[str]) -> int:
@@ -619,5 +664,6 @@ def kcex_snapshot(body: KcexSnapshot, db: Session = Depends(get_db),
                "filled_qty": 0.0, "status": "NEW", **o.model_dump(exclude={"order_id"})}
               for o in body.orders]
     apply_state(db, user_id=uid, exchange=body.exchange, device=body.device.strip(), source="browser",
-                credential_id=None, positions=positions, orders=orders)
+                credential_id=None, positions=positions, orders=orders,
+                entries_readable=body.entries_readable, tpsl_readable=body.tpsl_readable)
     return {"ok": True, "positions": len(positions), "orders": len(orders)}

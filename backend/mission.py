@@ -39,6 +39,10 @@ from sqlalchemy import Column, ForeignKey, Integer, String, UniqueConstraint
 from sqlalchemy.orm import Session
 
 import hub
+import alerts
+import journal
+import ladder_check
+import ladder_history
 from auth import require_pool_owner
 from database import Base, User, get_db
 
@@ -252,6 +256,38 @@ def _ladder_progress(p: dict, ladders: list, entries: dict) -> Optional[dict]:
     return None
 
 
+def _readable(p: dict, feeds: list) -> tuple[bool, bool]:
+    """(entry orders, position TP/SL): can this position's feed see them? Orders a
+    feed does show are always graded; this only decides what their absence means."""
+    if p["source"] in ("manual", "api"):       # api: no trigger orders, no position TP/SL
+        return False, False
+    if p["exchange"] == "lbank":
+        return False, True
+    feed = next((f for f in feeds if (f.exchange, f.device, f.source) ==
+                 (p["exchange"], p["device"], p["source"])), None)
+    return bool(feed and feed.entries_readable), bool(feed and feed.tpsl_readable)
+
+
+def _plan_check(db: Session, user_id: int, plan: dict, p: dict, feeds: list) -> Optional[dict]:
+    """Grade one position against the ladder plan (see ladder_check.py)."""
+    lev = p["leverage"]
+    # Order qty is in base coin, so its margin = qty x price / leverage.
+    pending = [{"price": o["price"],
+                "margin": o["qty"] * o["price"] / lev if lev and o["qty"] else None}
+               for o in p["pending_entries"]]
+    events = [ladder_history.as_dict(e)
+              for e in ladder_history.current_events(db, user_id, p["device"], p["symbol"], p["side"])]
+    position = {k: p[k] for k in ("symbol", "side", "leverage", "avg_entry", "margin")}
+    # A formula estimate is not the exchange's liq price, so it is not graded against.
+    entries_readable, tpsl_readable = _readable(p, feeds)
+    position.update(account=p["device"], entries_readable=entries_readable, tpsl_readable=tpsl_readable,
+                    liq_price=None if p["liq_estimated"] else p["liq_price"],
+                    # TP / SL of the position only, not the presets attached to entry orders
+                    tp_price=next((o["tp"] for o in p["exit_orders"] if o["tp"]), None),
+                    sl_price=next((o["sl"] for o in p["exit_orders"] if o["sl"]), None))
+    return ladder_check.evaluate(plan, position, pending, events)
+
+
 def build_summary(db: Session, user_id: int) -> dict:
     accounts, saved = load_accounts(db, user_id)
     pos_rows = (db.query(hub.HubPosition).filter_by(user_id=user_id, status="open")
@@ -281,6 +317,8 @@ def build_summary(db: Session, user_id: int) -> dict:
             known.add(key)
             accounts.append({"name": src.device, "exchange": src.exchange, "unlisted": True})
 
+    plan = ladder_history.load_plan(db, user_id)
+
     positions = []
     for row in pos_rows:
         p = hub._position_out(row, orders)
@@ -309,6 +347,7 @@ def build_summary(db: Session, user_id: int) -> dict:
                 "price": nxt["price"], "qty": nxt["qty"],
                 "distance_pct": (abs(mark - nxt["price"]) / mark * 100.0) if mark else None},
             "ladder": _ladder_progress(p, ladders, entries),
+            "plan_check": _plan_check(db, user_id, plan, p, feeds),
         })
         positions.append(p)
 
@@ -345,7 +384,8 @@ def build_summary(db: Session, user_id: int) -> dict:
             "accounts_saved": saved,
             "thresholds": {"danger_pct": LIQ_DANGER_PCT, "warn_pct": LIQ_WARN_PCT},
             "totals": agg(positions), "accounts": acc_out, "assets": asset_out,
-            "positions": positions}
+            "positions": positions, "journal": journal.block(db, user_id),
+            "alerts": alerts.block(db, user_id)}
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -420,6 +460,19 @@ def _manual_write(db: Session, row: "hub.HubPosition", body: ManualTrade) -> Non
                                 sl_price=price if kind == "sl" else None))
 
 
+def _manual_ladder(db: Session, row: "hub.HubPosition", *, new: bool) -> None:
+    """Ladder history for a hand-entered trade. A live feed of the same account,
+    symbol and side owns that ladder, so a manual duplicate leaves it alone."""
+    live = (db.query(hub.HubPosition)
+            .filter(hub.HubPosition.user_id == row.user_id, hub.HubPosition.device == row.device,
+                    hub.HubPosition.symbol == row.symbol, hub.HubPosition.side == row.side,
+                    hub.HubPosition.status == "open", hub.HubPosition.source != "manual").first())
+    if live is None:
+        ladder_history.record(db, row.user_id, row.device,
+                              {k: getattr(row, k) for k in
+                               ("symbol", "side", "margin", "avg_entry", "leverage", "liq_price")}, new=new)
+
+
 def _manual_row(db: Session, user_id: int, pos_id: int) -> "hub.HubPosition":
     row = db.query(hub.HubPosition).filter_by(id=pos_id, user_id=user_id, source="manual").first()
     if not row:
@@ -434,6 +487,7 @@ def add_manual(body: ManualTrade, db: Session = Depends(get_db), user: User = De
                           side=body.side, qty=0.0, opened_at=datetime.utcnow())
     db.add(row)
     _manual_write(db, row, body)
+    _manual_ladder(db, row, new=True)
     db.commit()
     return {"id": row.id}
 
@@ -445,15 +499,30 @@ def edit_manual(pos_id: int, body: ManualTrade, db: Session = Depends(get_db),
     if row.status != "open":
         raise HTTPException(status_code=409, detail="This trade is already closed.")
     _manual_write(db, row, body)
+    _manual_ladder(db, row, new=False)
     db.commit()
     return {"id": row.id}
 
 
 @router.delete("/manual/{pos_id}", status_code=204)
-def close_manual(pos_id: int, db: Session = Depends(get_db), user: User = Depends(require_pool_owner)):
-    """Marks the trade closed (kept for history) and removes its TP/SL."""
+def close_manual(pos_id: int, log: bool = False, db: Session = Depends(get_db),
+                 user: User = Depends(require_pool_owner)):
+    """Marks the trade closed (kept for history) and removes its TP/SL.
+
+    log=true also writes it to the trade journal at the live price ("Log & close");
+    without it the trade is only removed (for example a duplicate of a live feed)."""
     row = _manual_row(db, user.id, pos_id)
+    if row.status != "open":
+        raise HTTPException(status_code=409, detail="This trade is already closed.")
     row.status, row.closed_at = "closed", datetime.utcnow()
+    if log:
+        mark = live_price(row.symbol)
+        fields = journal.estimate_fields(db, row, mark=mark) if mark else None
+        if fields is None:
+            db.rollback()
+            raise HTTPException(status_code=409, detail="No live price for this symbol right now, so it "
+                                "cannot be logged. Try again in a moment, or use Remove.")
+        journal.write_trade(db, row, fields, "manual")
     db.query(hub.HubOrder).filter(hub.HubOrder.user_id == user.id, hub.HubOrder.source == "manual",
                                   hub.HubOrder.order_id.like(row.external_id + ":%")).delete(synchronize_session=False)
     db.commit()

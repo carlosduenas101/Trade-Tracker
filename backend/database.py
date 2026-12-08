@@ -136,6 +136,7 @@ class Trade(Base):
     notes = Column(String(1000), nullable=True)
     source = Column(String(10), nullable=False, default="manual")
     entries = Column(Integer, nullable=True, default=1)
+    exchange = Column(String(30), nullable=True)   # where the trade was made: KCEX, Bitunix, LBank, ...
     user_id = Column(Integer, ForeignKey("users.id"), nullable=True, index=True)
 
     owner = relationship("User")
@@ -343,8 +344,10 @@ class TradeBase(BaseModel):
     risk_reward: Optional[float] = Field(None, ge=0)
     leverage: Optional[float] = Field(None, ge=1)
     notes: Optional[str] = Field(None, max_length=1000)
-    source: str = Field("manual", pattern="^(manual|api|import)$")
+    # auto = logged by Mission Control when a supervised position closed
+    source: str = Field("manual", pattern="^(manual|api|import|auto)$")
     entries: Optional[int] = Field(None, ge=1, description="Number of entries taken for this trade")
+    exchange: Optional[str] = Field(None, max_length=30, description="Exchange the trade was made on")
 
 
 class TradeCreate(TradeBase):
@@ -367,8 +370,9 @@ class TradeUpdate(BaseModel):
     risk_reward: Optional[float] = Field(None, ge=0)
     leverage: Optional[float] = Field(None, ge=1)
     notes: Optional[str] = Field(None, max_length=1000)
-    source: Optional[str] = Field(None, pattern="^(manual|api|import)$")
+    source: Optional[str] = Field(None, pattern="^(manual|api|import|auto)$")
     entries: Optional[int] = Field(None, ge=1)
+    exchange: Optional[str] = Field(None, max_length=30)
 
 
 class TradeResponse(TradeBase):
@@ -692,6 +696,22 @@ def _migrate() -> None:
                 conn.execute(text(
                     "ALTER TABLE trades ADD COLUMN user_id INTEGER REFERENCES users(id)"
                 ))
+            if "exchange" not in existing_cols:
+                logging.info("Migration: adding exchange column to trades")
+                conn.execute(text("ALTER TABLE trades ADD COLUMN exchange VARCHAR(30)"))
+
+    # Ladder checker columns (see migrations/006_ladder_checker.sql)
+    for table, column, ddl in (
+        ("hub_feeds", "entries_readable", "BOOLEAN"),
+        ("hub_feeds", "tpsl_readable", "BOOLEAN"),
+        ("ladder_events", "kind", "VARCHAR(12) NOT NULL DEFAULT 'entry'"),
+        ("ladder_events", "e1_margin", "FLOAT"),
+        ("ladder_events", "blended", "BOOLEAN NOT NULL DEFAULT FALSE"),
+    ):
+        if table in tables and column not in {c["name"] for c in insp.get_columns(table)}:
+            logging.info("Migration: adding %s column to %s", column, table)
+            with engine.begin() as conn:
+                conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}"))
 
     if "return_ledger" in tables:
         existing_cols = {c["name"] for c in insp.get_columns("return_ledger")}

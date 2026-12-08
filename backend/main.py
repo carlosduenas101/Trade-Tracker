@@ -48,7 +48,7 @@ except ImportError:  # not installed: keep Python's default certificate list
 
 import csv
 import io
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Optional
@@ -117,6 +117,9 @@ import hub  # position hub tables + poller (imported before init_db so its table
 import hub_ladder  # ladder planner/arm routes + reconcile (tables created with init_db)
 import user_settings  # per-user saved exchanges + optional fees (table created with init_db)
 import mission  # Mission Control summary across all accounts (table created with init_db)
+import journal  # closed trades from supervised accounts, logged automatically (tables created with init_db)
+import ladder_history  # PRIME-5 ladder plan + entry history (tables created with init_db)
+import alerts  # Mission Control phone/text alerts (tables created with init_db)
 
 # ---------------------------------------------------------------------------
 # Application setup
@@ -147,6 +150,10 @@ app.include_router(hub.router)
 app.include_router(hub_ladder.router)
 app.include_router(user_settings.router)
 app.include_router(mission.router)
+app.include_router(journal.router)
+app.include_router(ladder_history.router)
+app.include_router(alerts.router)
+app.include_router(alerts.public_router)
 
 
 @app.on_event("startup")
@@ -452,7 +459,7 @@ def bulk_delete_trades(
 _CSV_COLUMNS = [
     "symbol", "side", "entry_price", "exit_price", "quantity",
     "pnl", "roe", "leverage", "risk_reward", "entries",
-    "open_time", "close_time", "notes",
+    "open_time", "close_time", "exchange", "notes",
 ]
 
 @app.get("/template", tags=["Trades"], include_in_schema=True)
@@ -464,7 +471,7 @@ def download_template():
     writer.writerow([
         "BTC/USDT", "long", "60000", "62000", "0.1",
         "200", "3.33", "10", "2.0", "1",
-        "2024-01-01T10:00:00", "2024-01-01T12:00:00", "Example trade",
+        "2024-01-01T10:00:00", "2024-01-01T12:00:00", "KCEX", "Example trade",
     ])
     output.seek(0)
     return StreamingResponse(
@@ -543,6 +550,9 @@ def _parse_dt(val: str):
         except ValueError:
             continue
     return None
+
+
+AUTO_MATCH = timedelta(minutes=5)   # CSV row vs auto-logged trade: same trade if times this close
 
 
 @app.post("/import", tags=["Trades"])
@@ -628,6 +638,19 @@ async def import_trades(
                 errors.append(f"Row {i}: duplicate — trade already exists (id={duplicate.id})")
                 continue
 
+            # Already logged by Mission Control: same pair and side, open and close
+            # within AUTO_MATCH of the auto-logged times (those come from readings).
+            auto = db.query(Trade).filter(
+                Trade.user_id == current_user.id, Trade.source == "auto",
+                Trade.symbol == symbol, Trade.side == side,
+                Trade.close_time.between(close_time - AUTO_MATCH, close_time + AUTO_MATCH),
+                Trade.open_time.between(open_time - AUTO_MATCH, open_time + AUTO_MATCH),
+            ).first()
+            if auto:
+                skipped += 1
+                errors.append(f"Row {i}: duplicate — already logged automatically (id={auto.id})")
+                continue
+
             trade = Trade(
                 symbol=symbol,
                 side=side,
@@ -642,6 +665,7 @@ async def import_trades(
                 open_time=open_time,
                 close_time=close_time,
                 notes=row.get("notes") or None,
+                exchange=" ".join((row.get("exchange") or "").split())[:30] or None,
                 source="import",
                 is_win=pnl > 0,
                 duration_minutes=compute_duration(open_time, close_time),
@@ -702,6 +726,7 @@ def export_trades(
             _fmt(t.entries),
             _fmt(t.open_time),
             _fmt(t.close_time),
+            _fmt(t.exchange),
             _fmt(t.notes),
         ])
     output.seek(0)
