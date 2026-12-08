@@ -21,6 +21,7 @@ from fastapi.testclient import TestClient                    # noqa: E402
 
 import hub                                                   # noqa: E402
 import hub_ladder                                            # noqa: E402,F401  (tables)
+import ladder_check                                          # noqa: E402
 import mission                                               # noqa: E402
 import prometheus_feed                                       # noqa: E402
 from database import Base, SessionLocal, User, engine        # noqa: E402
@@ -97,12 +98,32 @@ p = body["positions"][0]
 check("position keys", set(p) == {
     "account", "exchange", "source", "symbol", "asset", "side", "leverage", "avg_entry", "mark_est",
     "margin", "unrealized_pnl", "roe_pct", "liq_price", "liq_estimated", "liq_distance_pct", "risk",
-    "stale", "age_seconds", "ladder", "next_entry", "has_tp", "has_sl", "plan_issues"}, set(p))
+    "stale", "age_seconds", "ladder", "next_entry", "has_tp", "has_sl", "plan_issues",
+    "plan_badge", "plan_unchecked"}, set(p))
 check("manual position with risk", p["source"] == "manual" and p["risk"] in ("danger", "warn", "ok"), p["risk"])
 check("liq distance 5%", abs(p["liq_distance_pct"] - 5.0) < 1e-6, p["liq_distance_pct"])
 check("next entry reduced", set(p["next_entry"]) == {"price", "distance_pct"})
 check("has_tp / has_sl", p["has_tp"] is True and p["has_sl"] is False)
-check("plan_issues are labels", p["plan_issues"] and all(isinstance(x, str) for x in p["plan_issues"]))
+check("plan_issues shape", all(set(x) == {"key", "label", "status", "reason"} for x in p["plan_issues"]),
+      p["plan_issues"])
+
+
+def plan_of(badge, *checks):
+    return prometheus_feed._position({"plan_check": {"badge": badge, "checks": [
+        {"key": k, "label": k.title(), "status": s, "reason": r, "expected": None, "actual": None}
+        for k, s, r in checks]}})
+
+
+q = plan_of("grey", ("avg", ladder_check.OK, ""), ("next", ladder_check.NOT_READABLE, "x"),
+            ("tp", ladder_check.VERIFY, "y"))
+check("grey only: no issues", q["plan_issues"] == [] and q["plan_unchecked"] == 2 and q["plan_badge"] == "grey", q)
+q = plan_of("red", ("next", ladder_check.MISSING, "r" * 300), ("tp", ladder_check.VERIFY, ""))
+check("missing reported", [(i["key"], i["status"]) for i in q["plan_issues"]] == [("next", "Missing")], q)
+check("reason trimmed", len(q["plan_issues"][0]["reason"]) == 120)
+q = plan_of("yellow", ("tp", ladder_check.PARTIAL, "half"), ("sl", ladder_check.OK, ""))
+check("partial reported", [i["status"] for i in q["plan_issues"]] == ["Partial"] and q["plan_unchecked"] == 0, q)
+q = prometheus_feed._position({})
+check("no plan check", q["plan_issues"] == [] and q["plan_badge"] is None and q["plan_unchecked"] == 0)
 
 for word in ("order_id", "phone", "credential", "api_key", "secret"):
     check(f"response has no '{word}'", word not in r.text.lower())

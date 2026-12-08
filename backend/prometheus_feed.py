@@ -24,6 +24,8 @@ from auth import pool_owner_id
 from database import get_db
 
 FEED_ERROR_MAX = 120
+PLAN_REASON_MAX = 120
+_UNCHECKED = (ladder_check.NOT_READABLE, ladder_check.VERIFY)   # grey: nothing to conclude
 
 router = APIRouter(prefix="/internal/prometheus", tags=["Prometheus"], include_in_schema=False)
 
@@ -59,6 +61,7 @@ def _account(a: dict) -> dict:
 
 def _position(p: dict) -> dict:
     ladder, nxt, plan = p.get("ladder"), p.get("next_entry"), p.get("plan_check")
+    checks = (plan or {}).get("checks", [])
     return {
         **_pick(p, "account", "exchange", "source", "symbol", "asset", "side", "leverage", "avg_entry",
                 "mark_est", "margin", "unrealized_pnl", "roe_pct", "liq_price", "liq_estimated",
@@ -68,7 +71,11 @@ def _position(p: dict) -> dict:
         # TP / SL of the position itself, not presets attached to pending entry orders
         "has_tp": any(o.get("tp") for o in p.get("exit_orders") or []),
         "has_sl": any(o.get("sl") for o in p.get("exit_orders") or []),
-        "plan_issues": [c["label"] for c in (plan or {}).get("checks", []) if c["status"] != ladder_check.OK],
+        "plan_badge": (plan or {}).get("badge"),
+        "plan_issues": [{**_pick(c, "key", "label", "status"),
+                         "reason": (c.get("reason") or "")[:PLAN_REASON_MAX]}
+                        for c in checks if c["status"] not in (ladder_check.OK, *_UNCHECKED)],
+        "plan_unchecked": sum(c["status"] in _UNCHECKED for c in checks),
     }
 
 
