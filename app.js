@@ -488,6 +488,7 @@ const dom = {
   fCloseTime: $('fCloseTime'),
   fNotes:     $('fNotes'),
   fEntries:   $('fEntries'),
+  fExchange:  $('fExchange'),
   qtyConversion:         $('qtyConversion'),
   qtyConverted:          $('qtyConverted'),
   leverageNotionalGroup: $('leverageNotionalGroup'),
@@ -823,7 +824,7 @@ async function loadDashboard() {
   dom.tableError.hidden = true;
   setMetricsLoading(true);
   if (!state.loaded) {
-    dom.tradesBody.innerHTML = `<tr class="table-empty-row"><td colspan="15">${escHtml(t('table.loading'))}</td></tr>`;
+    dom.tradesBody.innerHTML = `<tr class="table-empty-row"><td colspan="16">${escHtml(t('table.loading'))}</td></tr>`;
   }
 
   const [m, tr] = await Promise.allSettled([apiFetch(`/metrics${qs}`), apiFetch(`/trades${qs}`)]);
@@ -1045,7 +1046,7 @@ function applyTableFilters(trades, opts = {}) {
     if (!opts.ignoreSymbols && symbols.size && !symbols.has((tr.symbol || '').toUpperCase())) return false;
     if (side && (tr.side || '').toLowerCase() !== side) return false;
     if (q) {
-      const hay = `${tr.symbol || ''} ${tr.side || ''} ${tr.notes || ''} ${tr.source || ''}`.toLowerCase();
+      const hay = `${tr.symbol || ''} ${tr.side || ''} ${tr.notes || ''} ${tr.source || ''} ${tr.exchange || ''}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -1078,7 +1079,7 @@ function renderTradesTable(filtered) {
 
   if (!filtered.length) {
     const msg = total ? t('table.nomatch') : t('table.empty');
-    dom.tradesBody.innerHTML = `<tr class="table-empty-row"><td colspan="15">${escHtml(msg)}</td></tr>`;
+    dom.tradesBody.innerHTML = `<tr class="table-empty-row"><td colspan="16">${escHtml(msg)}</td></tr>`;
     return;
   }
 
@@ -1115,6 +1116,7 @@ function renderTradesTable(filtered) {
       <td class="td-num td-lev">${trade.leverage != null ? escHtml(Number(trade.leverage)) + '×' : '—'}</td>
       <td class="td-num td-dim">${formatDuration(dur)}</td>
       <td><span class="td-source">${escHtml(trade.source ?? 'manual')}</span></td>
+      <td class="td-exchange">${trade.exchange ? `<span class="exchange-chip">${escHtml(trade.exchange)}</span>` : '<span class="td-dim">—</span>'}</td>
       <td class="td-notes" title="${escHtml(trade.notes ?? '')}">${escHtml(trade.notes ?? '')}</td>
       <td class="td-actions">
         <button class="action-btn action-btn--edit" type="button" aria-label="Edit trade ${escHtml(trade.symbol ?? '')}"
@@ -1386,8 +1388,8 @@ function downloadBlob(blob, name) {
 }
 
 function downloadTemplate() {
-  const headers = 'symbol,side,entry_price,exit_price,quantity,pnl,roe,leverage,risk_reward,entries,open_time,close_time,notes';
-  const example = 'BTC/USDT,long,60000,62000,0.1,200,3.33,10,2.0,1,2024-01-01T10:00:00,2024-01-01T12:00:00,Example trade';
+  const headers = 'symbol,side,entry_price,exit_price,quantity,pnl,roe,leverage,risk_reward,entries,open_time,close_time,exchange,notes';
+  const example = 'BTC/USDT,long,60000,62000,0.1,200,3.33,10,2.0,1,2024-01-01T10:00:00,2024-01-01T12:00:00,KCEX,Example trade';
   downloadBlob(new Blob([headers + '\n' + example], { type: 'text/csv' }), 'trades_template.csv');
 }
 
@@ -1632,6 +1634,7 @@ function openEditModal(id) {
   dom.fRR.value       = trade.risk_reward ?? '';
   dom.fEntries.value  = trade.entries ?? '';
   dom.fNotes.value    = trade.notes ?? '';
+  dom.fExchange.value = trade.exchange ?? '';
 
   // The form takes USDT and the backend stores coins (qty / entry on save, for
   // either side), so the reverse is coins x entry for either side too.
@@ -1711,7 +1714,9 @@ function handleFormSubmit(e) {
     open_time:   `${openTime}:00`,
     close_time:  `${closeTime}:00`,
     notes,
-    source:      'manual',
+    exchange:    dom.fExchange.value.trim().replace(/\s+/g, ' ') || null,
+    // editing keeps where the trade came from (auto / import); only new trades are manual
+    source:      (state.editingId && state.trades.find(x => String(x.id) === String(state.editingId))?.source) || 'manual',
   });
 }
 

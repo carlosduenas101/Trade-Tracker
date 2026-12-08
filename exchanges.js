@@ -35,13 +35,15 @@
 
   // ── Calculator selector ────────────────────────────────────
   function fillCalcSelect() {
+    // Always offer the built-in exchanges (unless the user saved one as not used), plus their own
+    const names = PRESETS.filter(p => !list.some(x => x.name.toLowerCase() === p.toLowerCase() && !x.enabled));
+    for (const x of list) if (x.enabled && !names.some(n => n.toLowerCase() === x.name.toLowerCase())) names.push(x.name);
+    const dl = $('exchangeOptions');            // suggestions for the trade form's Exchange field
+    if (dl) dl.innerHTML = names.map(n => `<option value="${esc(n)}"></option>`).join('');
     const sel = $('lcExchange');
     if (!sel) return;
     let keep = '';
     try { keep = localStorage.getItem(SEL_KEY) || ''; } catch { /* storage unavailable */ }
-    // Always offer the built-in exchanges (unless the user saved one as not used), plus their own
-    const names = PRESETS.filter(p => !list.some(x => x.name.toLowerCase() === p.toLowerCase() && !x.enabled));
-    for (const x of list) if (x.enabled && !names.some(n => n.toLowerCase() === x.name.toLowerCase())) names.push(x.name);
     sel.innerHTML = '<option value="">Not set</option>' +
       names.map(n => `<option value="${esc(n)}">${esc(n)}</option>`).join('');
     sel.value = names.includes(keep) ? keep : '';
