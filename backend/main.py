@@ -120,6 +120,7 @@ import mission  # Mission Control summary across all accounts (table created wit
 import journal  # closed trades from supervised accounts, logged automatically (tables created with init_db)
 import ladder_history  # PRIME-5 ladder plan + entry history (tables created with init_db)
 import alerts  # Mission Control phone/text alerts (tables created with init_db)
+import prometheus_feed  # read-only positions feed for Prometheus (token, no login)
 
 # ---------------------------------------------------------------------------
 # Application setup
@@ -154,6 +155,7 @@ app.include_router(journal.router)
 app.include_router(ladder_history.router)
 app.include_router(alerts.router)
 app.include_router(alerts.public_router)
+app.include_router(prometheus_feed.router)
 
 
 @app.on_event("startup")
